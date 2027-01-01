@@ -1,0 +1,43 @@
+# Optional: puts the service behind an existing Traefik reverse proxy with HTTPS.
+# Needs Docker Compose 2.24 or newer, a "websecure" entrypoint and a certificate
+# resolver named "le". The Feather display also needs an "mqtts" entrypoint (8883).
+#
+# Turn it on in .env:
+#   COMPOSE_FILE=docker-compose.yml:docker-compose.traefik.yml
+#   OTP_DOMAIN=otp.example.com
+services:
+  bambu-otp-service:
+    ports: !reset []
+    environment:
+      - TRUST_PROXY=true
+    networks:
+      - default
+      - traefik
+    labels:
+      - traefik.enable=true
+      - traefik.docker.network=${TRAEFIK_NETWORK:-traefik_proxy}
+      - traefik.http.routers.bambu-otp.rule=Host(`${OTP_DOMAIN:?Set OTP_DOMAIN in .env}`)
+      - traefik.http.routers.bambu-otp.entrypoints=websecure
+      - traefik.http.routers.bambu-otp.tls=true
+      - traefik.http.routers.bambu-otp.tls.certresolver=le
+      - traefik.http.services.bambu-otp.loadbalancer.server.port=3000
+
+  mqtt-broker:
+    ports: !reset []
+    networks:
+      - default
+      - traefik
+    labels:
+      - traefik.enable=true
+      - traefik.docker.network=${TRAEFIK_NETWORK:-traefik_proxy}
+      - traefik.tcp.routers.mqtts.rule=HostSNI(`${OTP_DOMAIN}`)
+      - traefik.tcp.routers.mqtts.entrypoints=mqtts
+      - traefik.tcp.routers.mqtts.tls=true
+      - traefik.tcp.routers.mqtts.tls.certresolver=le
+      - traefik.tcp.routers.mqtts.service=mqtt
+      - traefik.tcp.services.mqtt.loadbalancer.server.port=1883
+
+networks:
+  traefik:
+    name: ${TRAEFIK_NETWORK:-traefik_proxy}
+    external: true

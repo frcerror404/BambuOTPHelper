@@ -1,224 +1,176 @@
 import { Injectable, Logger, OnModuleDestroy, OnModuleInit } from '@nestjs/common';
 import { ImapFlow } from 'imapflow';
 import { simpleParser } from 'mailparser';
+import { numberFromEnv } from '../config';
 import { OtpService } from '../otp/otp.service';
 
+const MIN_RETRY_MS = 5_000;
+const MAX_RETRY_MS = 5 * 60_000;
+
+/**
+ * Watches the inbox for Bambu emails.
+ *
+ * Progress is tracked by message UID rather than by message count, so deleting mail
+ * never hides a new message, and anything that arrives while disconnected is picked
+ * up after reconnecting.
+ */
 @Injectable()
 export class ImapService implements OnModuleInit, OnModuleDestroy {
   private readonly logger = new Logger(ImapService.name);
+  private readonly pollMs = numberFromEnv(process.env.IMAP_POLL_SECONDS, 30) * 1000;
   private client?: ImapFlow;
-  private reconnectTimer?: NodeJS.Timeout;
-  private idleLoopActive = false;
-  private lastKnownCount = 0;
-  private readonly reconnectIntervalMs = process.env.IMAP_RECONNECT_INTERVAL_MS
-    ? Number(process.env.IMAP_RECONNECT_INTERVAL_MS)
-    : 60 * 60 * 1000;
+  private stopped = false;
+  private wake?: () => void;
+  private lastUid?: number;
+  private uidValidity?: bigint;
 
   constructor(private readonly otpService: OtpService) {}
 
-  async onModuleInit() {
-    if (!this.ensureCredentials()) {
-      return;
-    }
-
-    this.client = this.createClient();
-    await this.startListening();
+  onModuleInit() {
+    void this.run();
   }
 
   async onModuleDestroy() {
-    this.stopIdleLoop();
+    this.stopped = true;
+    this.wake?.();
+    this.client?.close();
+  }
 
-    if (this.reconnectTimer) {
-      clearInterval(this.reconnectTimer);
-      this.reconnectTimer = undefined;
+  private async run() {
+    let retryMs = MIN_RETRY_MS;
+
+    while (!this.stopped) {
+      try {
+        await this.connect();
+        retryMs = MIN_RETRY_MS;
+        await this.watch();
+      } catch (error) {
+        if (!this.stopped) {
+          const detail = error as Error & { responseText?: string };
+          this.logger.error(`IMAP error: ${detail.responseText || detail.message}`);
+        }
+      }
+
+      this.client?.close();
+      this.client = undefined;
+      if (this.stopped) return;
+
+      this.logger.log(`Reconnecting to IMAP in ${retryMs / 1000}s`);
+      await this.sleep(retryMs);
+      retryMs = Math.min(retryMs * 2, MAX_RETRY_MS);
     }
+  }
 
-    await this.client?.logout().catch((error) => {
-      this.logger.error('Error closing IMAP connection', error as Error);
+  private async connect() {
+    const client = this.createClient();
+    this.client = client;
+
+    client.on('error', (error: Error) => {
+      this.logger.warn(`IMAP connection problem: ${error.message}`);
     });
-  }
+    client.on('close', () => this.wake?.());
+    client.on('exists', () => this.wake?.());
 
-  private async startListening() {
-    if (!this.client) {
-      return;
+    await client.connect();
+    const mailbox = await client.mailboxOpen('INBOX', { readOnly: true });
+
+    // On first start (or if the server renumbered the mailbox) only look at new mail.
+    if (this.lastUid === undefined || this.uidValidity !== mailbox.uidValidity) {
+      this.lastUid = mailbox.uidNext - 1;
+      this.uidValidity = mailbox.uidValidity;
     }
 
-    await this.client.connect();
-    const mailbox = await this.client.mailboxOpen('INBOX');
-    this.lastKnownCount = mailbox.exists;
-    this.logger.log('Connected to Gmail IMAP and monitoring INBOX');
-
-    this.startIdleLoop();
-    this.scheduleReconnect();
+    this.logger.log('Connected to IMAP and watching INBOX');
   }
 
-  private scheduleReconnect() {
-    if (this.reconnectTimer) {
-      clearInterval(this.reconnectTimer);
+  /** Checks on every new-mail notification, and on a timer in case one is missed. */
+  private async watch() {
+    while (!this.stopped && this.client?.usable) {
+      // Listen for the next notification before checking, so none slips in between.
+      const next = this.sleep(this.pollMs);
+      await this.checkForNewMail(this.client);
+      void this.client.idle().catch(() => this.wake?.());
+      await next;
     }
+  }
 
-    this.reconnectTimer = setInterval(() => {
-      void this.restartConnection().catch((error) => {
-        this.logger.error('Error restarting IMAP connection', error as Error);
+  private async checkForNewMail(client: ImapFlow) {
+    const firstNew = (this.lastUid ?? 0) + 1;
+    const candidates: { uid: number; receivedAt: Date; isBambu: boolean }[] = [];
+
+    // Read only the headers first; the body is fetched for Bambu emails alone.
+    for await (const message of client.fetch(
+      `${firstNew}:*`,
+      { uid: true, envelope: true, internalDate: true },
+      { uid: true },
+    )) {
+      // "N:*" always returns the newest message, even when its UID is below N.
+      if (message.uid < firstNew) continue;
+
+      const from = (message.envelope?.from ?? [])
+        .map((address) => `${address.name ?? ''} ${address.address ?? ''}`)
+        .join(' ');
+      candidates.push({
+        uid: message.uid,
+        receivedAt: new Date(message.internalDate ?? Date.now()),
+        isBambu: isFromBambu(message.envelope?.subject, from),
       });
-    }, this.reconnectIntervalMs);
-  }
-
-  private async restartConnection() {
-    if (!this.client) {
-      return;
     }
 
-    this.logger.log('Restarting IMAP connection');
-    this.stopIdleLoop();
+    candidates.sort((a, b) => a.uid - b.uid);
 
-    await this.client.logout().catch((error) => {
-      this.logger.error('Error closing IMAP connection', error as Error);
-    });
+    for (const { uid, receivedAt, isBambu } of candidates) {
+      if (isBambu) {
+        const message = await client.fetchOne(String(uid), { source: true }, { uid: true });
+        if (message && message.source) {
+          const code = extractCode((await simpleParser(message.source)).text);
+          if (code) {
+            this.otpService.setOtp(code, receivedAt);
+          } else {
+            this.logger.warn('Bambu email received but no 6-digit code found');
+          }
+        }
+      }
 
-    this.client = this.createClient();
-    await this.client.connect();
-    const mailbox = await this.client.mailboxOpen('INBOX');
-    this.lastKnownCount = mailbox.exists;
-
-    this.startIdleLoop();
-  }
-
-  private ensureCredentials(): boolean {
-    const user = process.env.GMAIL_USER;
-    const password = process.env.GMAIL_APP_PASSWORD;
-
-    if (!user || !password) {
-      this.logger.error('GMAIL_USER and GMAIL_APP_PASSWORD must be set');
-      return false;
+      this.lastUid = uid;
     }
-
-    return true;
   }
 
-  private createClient(): ImapFlow {
-    const user = process.env.GMAIL_USER ?? '';
-    const password = process.env.GMAIL_APP_PASSWORD ?? '';
-
-    const client = new ImapFlow({
+  protected createClient(): ImapFlow {
+    return new ImapFlow({
       host: process.env.IMAP_HOST || 'imap.gmail.com',
-      port: process.env.IMAP_PORT ? Number(process.env.IMAP_PORT) : 993,
+      port: numberFromEnv(process.env.IMAP_PORT, 993),
       secure: true,
-      auth: { user, pass: password },
+      auth: {
+        user: process.env.GMAIL_USER ?? '',
+        pass: normalizeAppPassword(process.env.GMAIL_APP_PASSWORD ?? ''),
+      },
       logger: false,
       disableAutoIdle: true,
     });
-
-    client.on('error', (err) => {
-      this.logger.error('IMAP connection error', err as Error);
-    });
-
-    client.on('exists', (data) => {
-      void this.handleExists(data.count).catch((error) => {
-        this.logger.error('Error handling new mail notification', error as Error);
-      });
-    });
-
-    return client;
   }
 
-  private startIdleLoop() {
-    if (this.idleLoopActive || !this.client) {
-      return;
-    }
-
-    this.idleLoopActive = true;
-    void this.runIdleLoop();
-  }
-
-  private stopIdleLoop() {
-    this.idleLoopActive = false;
-  }
-
-  private async runIdleLoop() {
-    if (!this.client) {
-      return;
-    }
-
-    while (this.client && this.idleLoopActive) {
-      try {
-        await this.client.idle();
-      } catch (error) {
-        if (!this.idleLoopActive) {
-          return;
-        }
-        this.logger.error('IMAP idle error', error as Error);
-        await this.delay(1000);
-      }
-    }
-  }
-
-  private async handleExists(totalMessages: number) {
-    if (!this.client) {
-      return;
-    }
-
-    if (totalMessages <= this.lastKnownCount) {
-      return;
-    }
-
-    for (let sequence = this.lastKnownCount + 1; sequence <= totalMessages; sequence += 1) {
-      await this.handleNewMail(sequence);
-    }
-
-    this.lastKnownCount = totalMessages;
-  }
-
-  private async handleNewMail(sequence: number) {
-    if (!this.client) {
-      return;
-    }
-
-    const message = await this.client.fetchOne(sequence, {
-      envelope: true,
-      source: true,
-    });
-
-    if (!message) {
-      return;
-    }
-
-    if (!message.source) {
-      return;
-    }
-
-    const parsed = await simpleParser(message.source);
-    const isBambuEmail = this.isFromBambu(parsed.subject, parsed.from?.text);
-
-    if (!isBambuEmail) {
-      this.logger.log(
-        `Ignoring non-Bambu email: subject="${parsed.subject || ''}" from="${
-          parsed.from?.text || ''
-        }"`,
-      );
-      return;
-    }
-
-    const textBody = parsed.text || '';
-    const codeMatch = textBody.match(/\b(\d{6})\b/);
-
-    if (!codeMatch) {
-      this.logger.warn('Bambu email received but no OTP code found');
-      return;
-    }
-
-    const receivedAt = parsed.date ?? new Date();
-    this.otpService.setOtp(codeMatch[1], receivedAt);
-  }
-
-  private isFromBambu(subject?: string | null, fromText?: string): boolean {
-    const combined = `${subject || ''} ${fromText || ''}`.toLowerCase();
-    return combined.includes('bambu');
-  }
-
-  private async delay(ms: number) {
-    return new Promise((resolve) => {
-      setTimeout(resolve, ms);
+  /** Waits for the given time, or until this.wake() is called. */
+  private sleep(ms: number) {
+    return new Promise<void>((resolve) => {
+      const timer = setTimeout(resolve, ms);
+      this.wake = () => {
+        clearTimeout(timer);
+        resolve();
+      };
     });
   }
+}
+
+/** Google shows app passwords as "abcd efgh ijkl mnop"; the spaces aren't part of it. */
+export function normalizeAppPassword(password: string): string {
+  return /^[a-z]{4}( [a-z]{4}){3}$/i.test(password) ? password.replace(/ /g, '') : password;
+}
+
+export function isFromBambu(subject?: string | null, from?: string): boolean {
+  return `${subject || ''} ${from || ''}`.toLowerCase().includes('bambu');
+}
+
+export function extractCode(text?: string): string | undefined {
+  return text?.match(/\b(\d{6})\b/)?.[1];
 }

@@ -1,68 +1,104 @@
 import { Injectable, Logger, OnModuleDestroy, OnModuleInit } from '@nestjs/common';
 import { connect, MqttClient } from 'mqtt';
-import { OtpPayload } from './otp.types';
+import { MqttOtpPayload, OtpPayload } from './otp.types';
 
+const REFRESH_MS = 5000;
+
+/**
+ * Publishes codes to MQTT for microcontroller displays. Optional: does nothing
+ * unless OTP_MQTT_URL is set.
+ *
+ * Messages are retained so a display that reboots still gets the current code. While
+ * a code is valid it is republished with an updated countdown, then the retained
+ * message is cleared, so an old code can never look new.
+ */
 @Injectable()
 export class MqttService implements OnModuleInit, OnModuleDestroy {
   private readonly logger = new Logger(MqttService.name);
   private client?: MqttClient;
-  private readonly brokerUrl: string;
-  private readonly topic: string;
-  private readonly username?: string;
-  private readonly password?: string;
-
-  constructor() {
-    this.brokerUrl = process.env.OTP_MQTT_URL || 'mqtts://mqtt-broker:8883';
-    this.topic = process.env.OTP_MQTT_TOPIC || 'bambu/otp';
-    this.username = process.env.OTP_MQTT_USERNAME;
-    this.password = process.env.OTP_MQTT_PASSWORD;
-  }
+  private current?: OtpPayload;
+  private refreshTimer?: NodeJS.Timeout;
+  private readonly brokerUrl = process.env.OTP_MQTT_URL;
+  private readonly topic = process.env.OTP_MQTT_TOPIC || 'bambu/otp';
 
   onModuleInit() {
+    if (!this.brokerUrl) {
+      this.logger.log('OTP_MQTT_URL not set; MQTT publishing is off');
+      return;
+    }
+
+    const allowSelfSigned =
+      (process.env.OTP_MQTT_ALLOW_SELF_SIGNED || '').toLowerCase() === 'true';
+
     this.client = connect(this.brokerUrl, {
-      username: this.username,
-      password: this.password,
-      // Allows self-signed certificates by skipping CA verification when using mqtts; set to true when relying on a trusted CA
-      rejectUnauthorized: false,
+      username: process.env.OTP_MQTT_USERNAME || undefined,
+      password: process.env.OTP_MQTT_PASSWORD || undefined,
+      rejectUnauthorized: !allowSelfSigned,
+      // If this service dies, the broker clears the retained code for us.
+      will: { topic: this.topic, payload: Buffer.alloc(0), qos: 0, retain: true },
     });
 
     this.client.on('connect', () => {
-      this.logger.log(`Connected to MQTT broker at ${this.brokerUrl}`);
+      this.logger.log('Connected to MQTT broker');
+      this.publishCurrent();
     });
 
     this.client.on('error', (error: Error) => {
-      this.logger.error('MQTT connection error', error);
+      this.logger.error(`MQTT connection error: ${error.message}`);
     });
   }
 
   publishOtp(payload: OtpPayload) {
-    if (!this.client) {
-      this.logger.warn('MQTT client not initialized; skipping publish');
-      return;
+    if (!this.client) return;
+
+    this.current = payload;
+    this.publishCurrent();
+
+    if (!this.refreshTimer) {
+      this.refreshTimer = setInterval(() => this.publishCurrent(), REFRESH_MS);
+    }
+  }
+
+  async onModuleDestroy() {
+    this.stopRefreshing();
+    this.current = undefined;
+
+    if (this.client) {
+      this.publishCurrent();
+      await this.client.endAsync();
+    }
+  }
+
+  private publishCurrent() {
+    const now = Date.now();
+    if (this.current && new Date(this.current.expiresAt).getTime() <= now) {
+      this.current = undefined;
+      this.stopRefreshing();
     }
 
-    if (!this.client.connected) {
-      this.logger.warn('MQTT client not connected; skipping publish');
-      return;
+    // When the connection comes back, the 'connect' handler publishes the latest state.
+    if (!this.client?.connected) return;
+
+    let message = '';
+    if (this.current) {
+      const payload: MqttOtpPayload = {
+        ...this.current,
+        ttlSeconds: Math.ceil((new Date(this.current.expiresAt).getTime() - now) / 1000),
+        ageSeconds: Math.max(
+          0,
+          Math.floor((now - new Date(this.current.receivedAt).getTime()) / 1000),
+        ),
+      };
+      message = JSON.stringify(payload);
     }
 
-    const message = JSON.stringify(payload);
-    this.client.publish(this.topic, message, { retain: true }, (error?: Error) => {
-      if (error) {
-        this.logger.error('Failed to publish OTP to MQTT', error);
-      }
+    this.client.publish(this.topic, message, { retain: true }, (error?: Error | null) => {
+      if (error) this.logger.error(`Failed to publish to MQTT: ${error.message}`);
     });
   }
 
-  onModuleDestroy() {
-    if (!this.client) {
-      return;
-    }
-
-    return new Promise<void>((resolve) => {
-      this.client?.end(false, {}, () => {
-        resolve();
-      });
-    });
+  private stopRefreshing() {
+    if (this.refreshTimer) clearInterval(this.refreshTimer);
+    this.refreshTimer = undefined;
   }
 }

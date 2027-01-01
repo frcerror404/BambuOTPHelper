@@ -1,3 +1,4 @@
+import os
 import time
 import json
 import ssl
@@ -10,21 +11,21 @@ import terminalio
 from adafruit_display_text import label
 from adafruit_display_shapes.rect import Rect
 
-import adafruit_connection_manager
 import adafruit_minimqtt.adafruit_minimqtt as MQTT
 
 # ---------------- CONFIG ----------------
+# Settings live in settings.toml on the CIRCUITPY drive. Copy settings.toml.example
+# to settings.toml and fill it in. Never put passwords in this file.
 
-WIFI_SSID = ""
-WIFI_PASSWORD = ""
+WIFI_SSID = os.getenv("CIRCUITPY_WIFI_SSID")
+WIFI_PASSWORD = os.getenv("CIRCUITPY_WIFI_PASSWORD")
 
-MQTT_BROKER = ""
-MQTT_PORT = 8883
-MQTT_TOPIC = ""
-
-# If your broker requires auth, set these (otherwise leave as None)
-MQTT_USERNAME = ""
-MQTT_PASSWORD = ""
+MQTT_BROKER = os.getenv("MQTT_BROKER")
+MQTT_PORT = int(os.getenv("MQTT_PORT") or 1883)
+MQTT_TOPIC = os.getenv("MQTT_TOPIC") or "bambu/otp"
+MQTT_USERNAME = os.getenv("MQTT_USERNAME") or None
+MQTT_PASSWORD = os.getenv("MQTT_PASSWORD") or None
+MQTT_USE_TLS = (os.getenv("MQTT_USE_TLS") or "false").lower() == "true"
 
 # UI / timing
 FALLBACK_TTL_S = 300.0     # default 5 minutes
@@ -32,7 +33,7 @@ UI_TICK_S = 0.2            # UI refresh cadence
 RECONNECT_DELAY_S = 2.0    # retry delay when MQTT is down
 
 PLACEHOLDER_CODE = "------"
-CLEAR_AFTER_S = 360.0   # 6 minutes
+CLEAR_DELAY_S = 60.0    # blank the screen this long after a code expires
 
 # ---------------- DISPLAY (CircuitPython 10) ----------------
 display = board.DISPLAY
@@ -174,6 +175,12 @@ ttl_s = FALLBACK_TTL_S
 
 # ---------------- WIFI ----------------
 
+if not WIFI_SSID or not MQTT_BROKER:
+    info_label.text = "Missing settings.toml"
+    print("Copy settings.toml.example to settings.toml and fill it in.")
+    while True:
+        time.sleep(1)
+
 print("Connecting Wi-Fi...")
 wifi.radio.connect(WIFI_SSID, WIFI_PASSWORD)
 print("Wi-Fi connected:", wifi.radio.ipv4_address)
@@ -208,7 +215,10 @@ def on_message(client, topic, message):
         except Exception:
             return
 
-    print("MQTT message:", topic, message)
+    # The server clears the topic when a code expires
+    if not message:
+        clear_code_ui()
+        return
 
     try:
         data = json.loads(message)
@@ -219,30 +229,28 @@ def on_message(client, topic, message):
     if not code:
         return
 
-    # Optional: let server send ttlSeconds (best for microcontrollers)
-    ttlSeconds = data.get("ttlSeconds")
-    if isinstance(ttlSeconds, (int, float)) and ttlSeconds > 0:
-        ttl_s = float(ttlSeconds)
-    else:
-        ttl_s = FALLBACK_TTL_S
+    # This board has no clock, so the server says how old the code is and how long
+    # it has left. That keeps the countdown right even after a reboot.
+    remaining = data.get("ttlSeconds")
+    age = data.get("ageSeconds")
+    if not isinstance(remaining, (int, float)):
+        remaining = FALLBACK_TTL_S
+    if not isinstance(age, (int, float)):
+        age = 0
+    if remaining <= 0:
+        clear_code_ui()
+        return
 
-    # Only update if it's new
+    now = time.monotonic()
+    ttl_s = float(remaining + age)
+    last_received_monotonic = now - age
+    expires_monotonic = now + remaining
+
     if code != latest_code:
         latest_code = code
         code_label.text = str(code)
 
-        last_received_monotonic = time.monotonic()
-        expires_monotonic = last_received_monotonic + ttl_s
-
-        # reset bar to full immediately
-        set_progress_fraction(1.0)
-        info_label.text = "Code received just now"
-
 # ---------------- MQTT CLIENT SETUP ----------------
-
-# connection_manager is the recommended socket setup for CP networking libs
-radio = wifi.radio
-cm = adafruit_connection_manager.ConnectionManager(radio)
 
 mqtt = MQTT.MQTT(
     broker=MQTT_BROKER,
@@ -251,7 +259,7 @@ mqtt = MQTT.MQTT(
     password=MQTT_PASSWORD,
     socket_pool=pool,
     ssl_context=ssl_context,
-    is_ssl=True,
+    is_ssl=MQTT_USE_TLS,
     keep_alive=60,
 )
 
@@ -273,8 +281,8 @@ def update_ui_time():
 
     elapsed = now - last_received_monotonic
 
-    # NEW: clear the UI after 6 minutes
-    if elapsed >= CLEAR_AFTER_S:
+    # Clear the screen shortly after the code expires
+    if expires_monotonic is not None and now >= expires_monotonic + CLEAR_DELAY_S:
         clear_code_ui()
         return
 

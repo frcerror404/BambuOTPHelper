@@ -5,16 +5,16 @@ import { OtpGateway } from './otp.gateway';
 import { OtpController } from './otp.controller';
 import { PlainWsService } from './plain-ws.service';
 import { MqttService } from './mqtt.service';
+import { isWebEnabled } from '../config';
 
-const otpControllersEnabled =
-  (process.env.OTP_CONTROLLERS_ENABLED || 'true').toLowerCase() === 'true';
+const otpControllersEnabled = isWebEnabled();
 
 const otpProviders = otpControllersEnabled
   ? [OtpService, OtpGateway, PlainWsService, MqttService]
   : [OtpService, MqttService];
 
 @Module({
-  imports: [AuthModule],
+  imports: otpControllersEnabled ? [AuthModule] : [],
   providers: otpProviders,
   controllers: otpControllersEnabled ? [OtpController] : [],
   exports: [OtpService],

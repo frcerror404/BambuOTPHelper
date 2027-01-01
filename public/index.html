@@ -8,6 +8,9 @@
   <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
   <link href="https://fonts.googleapis.com/css2?family=Space+Grotesk:wght@600;700&display=swap" rel="stylesheet">
   <style>
+    /* Hide the mouse pointer on wall displays once signed in. */
+    body:has(#login-panel.hidden) { cursor: none; }
+
     :root {
       --bg: #000;
       --text-active: #fff;
@@ -394,7 +397,10 @@
           });
 
           if (!res.ok) {
-            loginError.textContent = 'Invalid username or password.';
+            loginError.textContent =
+              res.status === 429
+                ? 'Too many failed logins. Try again in a few minutes.'
+                : 'Invalid username or password.';
             return;
           }
 
