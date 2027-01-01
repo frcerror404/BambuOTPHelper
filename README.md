@@ -70,6 +70,9 @@ Add this line, with your server's address:
 ~/kiosk.sh http://YOUR-SERVER:3000 &
 ```
 
+If you changed `WEB_PORT`, use that number instead of 3000. If the server is behind Traefik,
+use `https://YOUR-DOMAIN` with no port.
+
 Run `sudo raspi-config` to turn on desktop auto-login and turn off screen blanking, then
 reboot. Sign in once with a keyboard. The Pi stays signed in for 90 days (`SESSION_DAYS`).
 
