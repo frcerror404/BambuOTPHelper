@@ -3,6 +3,8 @@
 Shows Bambu Lab login codes on a screen next to your printers, so a team sharing one
 Bambu account doesn't have to chase down whoever can read the email.
 
+![A 6-digit login code shown full screen with a countdown bar](docs/code.png)
+
 1. Bambu emails a 6-digit login code to your shared Gmail inbox.
 2. A small service on your Docker server spots the email and pulls out the code.
 3. The code appears on a Raspberry Pi display with a countdown until it expires.
@@ -42,7 +44,11 @@ docker compose logs -f
 ```
 
 You should see `Connected to IMAP and watching INBOX`. Open `http://YOUR-SERVER:3000`
-and sign in with `UI_USERNAME` and `UI_PASSWORD`.
+and sign in with `UI_USERNAME` and `UI_PASSWORD`. It then waits for the next code.
+
+| Sign in | Waiting for a code |
+| --- | --- |
+| ![Sign-in page](docs/sign-in.png) | ![Display showing Connected and six dashes](docs/waiting.png) |
 
 To test it, sign in to Bambu with an email code, or send the inbox an email with the
 subject `Bambu test` and `123456` in the body.
