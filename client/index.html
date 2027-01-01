@@ -122,6 +122,13 @@
           value="http://localhost:3000"
           aria-label="OTP service base URL"
         />
+      </div>
+
+      <div class="row">
+        <label for="username-input">Username</label>
+        <input id="username-input" type="text" value="admin" autocomplete="username" />
+        <label for="password-input">Password</label>
+        <input id="password-input" type="password" autocomplete="current-password" />
         <button id="connect-btn">Connect</button>
       </div>
 
@@ -140,6 +147,8 @@
       const latestEl = document.getElementById('latest');
       const logEl = document.getElementById('log');
       const serverInput = document.getElementById('server-input');
+      const usernameInput = document.getElementById('username-input');
+      const passwordInput = document.getElementById('password-input');
       const connectBtn = document.getElementById('connect-btn');
 
       let socket;
@@ -156,8 +165,23 @@
         connectBtn.disabled = connected;
       };
 
-      const connect = () => {
-        const url = serverInput.value.trim();
+      const login = async (url) => {
+        const response = await fetch(`${url}/auth/login`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            username: usernameInput.value.trim(),
+            password: passwordInput.value,
+          }),
+        });
+        if (!response.ok) {
+          throw new Error(`HTTP ${response.status}`);
+        }
+        return (await response.json()).token;
+      };
+
+      const connect = async () => {
+        const url = serverInput.value.trim().replace(/\/$/, '');
         if (!url) {
           appendLog('Please enter a server URL before connecting.');
           return;
@@ -168,14 +192,24 @@
         }
 
         appendLog(`Connecting to ${url} ...`);
+
+        let token;
+        try {
+          token = await login(url);
+        } catch (err) {
+          appendLog(`Login failed: ${err.message}`);
+          return;
+        }
+
         socket = io(url, {
+          auth: { token },
           transports: ['websocket', 'polling'],
         });
 
         socket.on('connect', () => {
           setStatus('Connected', true);
           appendLog('Connected to server.');
-          fetchLatestOtp(url);
+          fetchLatestOtp(url, token);
         });
 
         socket.on('connect_error', (err) => {
@@ -194,9 +228,11 @@
         });
       };
 
-      const fetchLatestOtp = async (url) => {
+      const fetchLatestOtp = async (url, token) => {
         try {
-          const response = await fetch(`${url.replace(/\/$/, '')}/otp`);
+          const response = await fetch(`${url}/otp`, {
+            headers: { Authorization: `Bearer ${token}` },
+          });
           if (!response.ok) {
             throw new Error(`HTTP ${response.status}`);
           }

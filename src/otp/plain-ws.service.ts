@@ -1,6 +1,7 @@
 import { Injectable, Logger, OnModuleDestroy, OnModuleInit } from '@nestjs/common';
 import { HttpAdapterHost } from '@nestjs/core';
 import { IncomingMessage } from 'http';
+import { Duplex } from 'stream';
 import { Server as WsServer, WebSocket } from 'ws';
 import { AuthService } from '../auth/auth.service';
 import { OtpPayload } from './otp.types';
@@ -23,9 +24,15 @@ export class PlainWsService implements OnModuleInit, OnModuleDestroy {
       return;
     }
 
-    this.server = new WsServer({
-      server: httpServer,
-      path: '/ws',
+    // Socket.IO shares this HTTP server. Attaching ws directly would make it reject
+    // Socket.IO's upgrade requests, so only take the ones meant for /ws.
+    const server = new WsServer({ noServer: true });
+    this.server = server;
+    httpServer.on('upgrade', (request: IncomingMessage, socket: Duplex, head: Buffer) => {
+      if ((request.url || '').split('?')[0] !== '/ws') return;
+      server.handleUpgrade(request, socket, head, (client) => {
+        server.emit('connection', client, request);
+      });
     });
 
     this.server.on('connection', (socket: WebSocket, request: IncomingMessage) => {
@@ -38,6 +45,10 @@ export class PlainWsService implements OnModuleInit, OnModuleDestroy {
         socket.close(1008, 'unauthorized');
         return;
       }
+
+      socket.on('error', (error) => {
+        this.logger.warn(`WebSocket client error: ${error.message}`);
+      });
 
       this.logger.log('Plain WebSocket client connected');
 
